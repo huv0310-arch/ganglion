@@ -12,6 +12,7 @@ import tempfile
 import shutil
 import time
 import unittest
+import warnings
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -232,10 +233,11 @@ class TestKey(unittest.TestCase):
     def test_mention_stripped(self):
         self.assertEqual(_make_key("@Alice 转账"), _make_key("Alice 转账"))
 
-    def test_truncate_64(self):
+    def test_no_truncation(self):
+        """A2：整串哈希不截断——仅第 64 字后不同的两段内容不再撞 key（v0 会撞）。"""
         a = "x" * 100
         b = "x" * 64 + "截然不同的尾巴"
-        self.assertEqual(_make_key(a), _make_key(b))
+        self.assertNotEqual(_make_key(a), _make_key(b))
 
     def test_hash_16(self):
         k = _make_key("hello")
@@ -372,11 +374,170 @@ class TestVerdict(unittest.TestCase):
         self.assertEqual(g.check("b", processor=lambda c: (0, "no"))[0], 0)
         self.assertIsNone(g.check("c", processor=lambda c: (None, "待定"))[0])
 
-    def test_none_also_recorded(self):
+
+# ══════════ A1/A2 地址算法 v2（backlog #1/#3） ══════════
+
+class TestAddressV2(unittest.TestCase):
+    """NFKC + Unicode 类别剥标点 + 整串哈希。"""
+
+    def test_fullwidth_halfwidth_same_key(self):
+        """A2 漏命中修复：全角 京Ａ１２３４５ 与半角 京A12345 同址（v0 不撞）。"""
+        self.assertEqual(_make_key("京Ａ１２３４５"), _make_key("京A12345"))
+
+    def test_curly_quotes_same_key(self):
+        """A2 漏命中修复：弯引号 “yes” 与直引号 "yes" 同址。"""
+        self.assertEqual(_make_key("“yes”"), _make_key('"yes"'))
+
+    def test_no_escape_warnings(self):
+        """A1：模块源码编译零 SyntaxWarning（v0 的 \\[ 无效转义在 3.12+ 报警）。"""
+        import pathlib
+        src = pathlib.Path(ganglion_v11.__file__).read_text(encoding="utf-8")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compile(src, "ganglion_v11_a1_check", "exec")
+        bad = [w for w in caught if issubclass(w.category, SyntaxWarning)]
+        self.assertEqual(bad, [], "存在 SyntaxWarning: %s" % [str(w.message) for w in bad])
+
+    def test_punctuation_stripped_by_category(self):
+        """按 Unicode 类别剥标点：生僻符号（如 ‽⁈）也剥，不再依赖手写字符集。"""
+        self.assertEqual(_make_key("好‽吧⁈"), _make_key("好吧"))
+
+
+# ══════════ A3 pending 不固化（backlog #2） ══════════
+
+class TestPendingNotFrozen(unittest.TestCase):
+    """processor 返回 None = 待判：落标记带时间，下轮必重判，绝不借用。"""
+
+    def test_pending_recorded_with_time(self):
+        mem = {}
+        Ganglion(mem=mem).check("待定的", processor=lambda c: (None, "待定"))
+        self.assertEqual(len(mem), 1, "pending 没落账（应留痕可查）")
+        v, r, t = list(mem.values())[0]
+        self.assertIsNone(v)
+        self.assertTrue(r.startswith("pending:"))
+        self.assertAlmostEqual(t, time.time(), delta=5)
+
+    def test_pending_reruns_next_round(self):
+        """关键差异：同一 pending key 第二次必须重跑 processor（v0 会复用 None 一整个 ttl）。"""
+        calls = []
+
+        def proc(c):
+            calls.append(1)
+            return (None, "判不了") if len(calls) < 3 else (1, "终于判了")
+
+        g = Ganglion(mem={})
+        g.check("难 case", processor=proc)
+        verdict, reason = g.check("难 case", processor=proc)
+        self.assertEqual(len(calls), 2, "pending 被当成结论复用了！")
+        self.assertIsNone(verdict)
+        verdict, reason = g.check("难 case", processor=proc)
+        self.assertEqual(verdict, 1)
+        self.assertEqual(reason, "终于判了")
+
+    def test_expired_pending_then_real_verdict_not_shadowed(self):
+        """pending 之后判出来了：新判决正常生效，不被旧 pending 标记挡掉。"""
         mem = {}
         g = Ganglion(mem=mem)
-        g.check("待定的", processor=lambda c: (None, "待定"))
-        self.assertEqual(len(mem), 1)
+        g.check("先判不了", processor=lambda c: (None, "待定"))
+        verdict, reason = g.check("先判不了", processor=lambda c: (1, "通过"))
+        self.assertEqual(verdict, 1)
+        self.assertNotIn("[记忆:", reason)
+
+    def test_ttl_zero_pending_still_reruns(self):
+        """ttl=0（永不过期）也拦不住重判——pending 不参与 ttl 窗。"""
+        calls = []
+        g = Ganglion(mem={}, ttl=0)
+        g.check("永生待判", processor=lambda c: (calls.append(1), (None, "待定"))[1])
+        g.check("永生待判", processor=lambda c: (calls.append(1), (None, "待定"))[1])
+        self.assertEqual(len(calls), 2)
+
+
+# ══════════ A4 判决值校验（backlog #4） ══════════
+
+class TestVerdictValidation(unittest.TestCase):
+    """只收 True/False/0/1/None；'对'/2.5/[1]/{} 降级为 pending 并留痕。"""
+
+    def test_illegal_values_rejected(self):
+        for bad in ("对", 2.5, [1], {"v": 1}, object()):
+            mem = {}
+            g = Ganglion(mem=mem)
+            verdict, reason = g.check("坏值%r" % (type(bad).__name__,), processor=lambda c, b=bad: (b, "x"))
+            self.assertIsNone(verdict, "%r 竟然被当判决收下了" % (bad,))
+            self.assertIn("判决值非法", reason)
+            self.assertEqual(len(mem), 0, "%r 的非法判决写进缓存了" % (bad,))
+            self.assertIn("verdict:", _read_log())
+
+    def test_bool_and_int_accepted(self):
+        g = Ganglion(mem={})
+        self.assertEqual(g.check("t", processor=lambda c: (True, "是"))[0], True)
+        self.assertEqual(g.check("f", processor=lambda c: (False, "否"))[0], False)
+        self.assertEqual(g.check("z", processor=lambda c: (0, "零"))[0], 0)
+        self.assertEqual(g.check("o", processor=lambda c: (1, "一"))[0], 1)
+
+
+# ══════════ A5 存储可注入（backlog #5） ══════════
+
+class _DictLikeStore:
+    """只要 __contains__/__getitem__/__setitem__ 就能当记忆。"""
+
+    def __init__(self):
+        self._d = {}
+
+    def __contains__(self, k):
+        return k in self._d
+
+    def __getitem__(self, k):
+        return tuple(self._d[k])
+
+    def __setitem__(self, k, v):
+        self._d[k] = list(v)
+
+
+class TestStorageInjection(unittest.TestCase):
+    def test_dict_like_object_works(self):
+        store = _DictLikeStore()
+        g = Ganglion(mem=store)
+        g.check("注入存储", processor=lambda c: (1, "判过"))
+        verdict, reason = g.check("注入存储", processor=lambda c: (0, "不该重判"))
+        self.assertEqual(verdict, 1)
+        self.assertIn("[记忆:", reason)
+
+    def test_broken_store_fails_open(self):
+        """存储抛异常 → 留痕不抛，判决照常返回。"""
+        class Bad(dict):
+            def __setitem__(self, k, v):
+                raise RuntimeError("存储挂了")
+        g = Ganglion(mem=Bad())
+        verdict, reason = g.check("存不进", processor=lambda c: (1, "照判"))
+        self.assertEqual(verdict, 1)
+        self.assertIn("store:mem", _read_log())
+
+
+# ══════════ A6 异常语义写死（backlog #6） ══════════
+
+class TestExceptionSemantics(unittest.TestCase):
+    """抛错 = 判不了 = pending(None)，绝不 catch 成 0；旧账保留不动。"""
+
+    def test_exception_is_none_not_zero(self):
+        g = Ganglion(mem={})
+        verdict, reason = g.check("炸了", processor=lambda c: 1 / 0)
+        self.assertIsNone(verdict)
+        self.assertNotEqual(verdict, 0)
+
+    def test_old_entry_survives_exception(self):
+        """同 key 已有旧账 + 旧账已过期时 processor 抛错：本次给 None（不是 0），旧账一字不动。"""
+        mem = {}
+        g = Ganglion(mem=mem, ttl=1)
+        g.check("稳定", processor=lambda c: (1, "通过"))
+        key = _make_key("稳定")
+        v, r, t = mem[key]
+        mem[key] = (v, r, time.time() - 100)       # 把旧账挪出 ttl 窗
+        before = dict(mem)
+        verdict, reason = g.check("稳定", processor=lambda c: (_ for _ in ()).throw(RuntimeError("网络挂了")))
+        self.assertIsNone(verdict)
+        self.assertNotEqual(verdict, 0)
+        self.assertIn("检测异常", reason)
+        self.assertEqual(mem, before, "异常把旧账改了")
 
 
 if __name__ == "__main__":

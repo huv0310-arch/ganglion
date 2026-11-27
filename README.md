@@ -5,7 +5,7 @@
 > 105 行纯标准库 · 零依赖 · `import` 即用 · 自 2026-10-29 起**冻结**
 
 [![version](https://img.shields.io/badge/version-1.1-blue)](CHANGELOG.md)
-[![tests](https://img.shields.io/badge/tests-331%20passed-brightgreen)](#测试)
+[![tests](https://img.shields.io/badge/tests-271%20passed-brightgreen)](#测试)
 [![python](https://img.shields.io/badge/python-3.8+-blue)](#)
 [![lines](https://img.shields.io/badge/lines-105-informational)](#)
 [![stdlib](https://img.shields.io/badge/dependencies-0-blueviolet)](#)
@@ -230,10 +230,32 @@ print(probe.check(None))   # → (1, 'DB: 通')
    否则 A 通道命中的缓存会漏进 B 通道。本体刻意不管这件事，**由宿主补**。
 2. **记忆必须落盘**。挂在「每条消息起一个新进程」的钩子上时，进程内存活不过一条消息，
    不落盘等于白装。落盘前记得清掉过期与超量旧账。
-3. **长 prompt 别直接塞**。key 取的是剥噪后的前 64 字符，模板头固定的长 prompt 会全员撞格，
-   第一次判决灌给所有消息。要么自己 sha256 全文当 content 传，要么别装。
+3. **长 prompt 别直接塞**。`ganglion.py`（v0）的 key 取的是剥噪后的前 64 字符，模板头固定的长 prompt 会全员撞格，
+   第一次判决灌给所有消息。要么自己 sha256 全文当 content 传，要么用 `ganglion_v11.py`——
+   v1.1 的地址算法（`addr_version="v2"`）整串哈希不截断，这条坑只对 v0 成立。
 
 更多账本（fail-open 三层、回归台怎么搭、四个变体）见 [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md)。
+
+---
+
+## V1.1 迭代包：六条纰漏逐条修掉（待发布）
+
+`ganglion_v11.py` 在四条接缝（并发写保护、吞错留痕、默认保鲜期 1800、借出带账龄）之上，
+把已知清单里能动的六条全部落地，**每条都有可复算的验证**——仓根跑 `python demo.py`
+一键打印修前/修后对比数字，明细见 [CHANGELOG_V1.1.md](CHANGELOG_V1.1.md)：
+
+| # | 问题 | 修后 |
+|---|------|------|
+| 1 | 噪声字符集含无效转义，Python 3.12+ 报 SyntaxWarning | 改按 Unicode 类别剥标点，源码 0 报警 |
+| 2 | processor 返回 `None`（判不了）被固化成保鲜结论 | `None` = pending，下轮必重判，不占保鲜窗 |
+| 3 | key 只取前 64 字（假命中）且不做 Unicode 归一（全角/弯引号分裂，漏命中） | 地址算法 v2：NFKC + 剥 P\*/Z\* + 整串哈希不截断 |
+| 4 | 非法判决值（`'对'` / `2.5`）原样入库当结论 | 只收 `True/False/0/1/None`，其余降级 pending 并留痕 |
+| 5 | 记忆只能是内存 dict，进程一停归零 | 存储可注入（dict 样接口即可）+ 内置文件缓存跨重启 |
+| 6 | 异常语义没写死，抛错可能被吞成 `0` 造成误杀 | 抛错 = 未决 `None`，绝不落 0，旧账保留不动 |
+
+注意两点：原件 `ganglion.py` 依旧冻结一字未动；#3 是行为变更——v0 时期已存的记忆 key
+在 v1.1 下会失配（等价清库重判，判决本身无损），账本层 `addr()` 仍走 v0 尺不受影响。
+测试口径：`tests/test_ganglion_v11.py` 45 条，公开面全量 271 passed，conformance 45/45。
 
 ### 读账先 `audit()`，再喊"链断了"（2.1）
 
@@ -259,7 +281,7 @@ python -m unittest discover -s tests -v
 
 V1 冻结那 19 条（`tests/test_ganglion.py`）零依赖，其中 `test_exception_not_written` 钉住 fail-open 不落账；`tests/test_frozen_original.py` 再钉住**原件没被改过**——校验 sha256、行数 105、以及骨里不出现任何业务词。全库总数见下一行。
 
-公开面全套（V1/V1.1/账本核心/audit/压测与 fuzz——fuzz 等 15 个文件只写 pytest 风格，`unittest discover` 收它们会撞 loader，属预期）用 pytest 收是 **258 条**（v2.1 补齐：此前 README 引用的一串 `tests/test_*.py` 钉子没拷进公开面，文档指向不存在的文件——本轮全数落位并实测）（round 57 加了崩溃注入 8 条、round 58 加了 IO 错误注入 5 条、round 59 加了长跑稳态 2 条、round 60 加了损坏与恶意输入 9 条、round 61 加了文件损坏 fuzz 19 条、收编公开仓 v1.1 线加了冻结原件与 v1.1 共 3 条；参数化会把一组用例展开成多条；两个数都是实测的，不是估的）。
+公开面全套（V1/V1.1/账本核心/audit/压测与 fuzz）用 pytest 收是 **271 条**（v2.1 补齐：此前 README 引用的一串 `tests/test_*.py` 钉子没拷进公开面，文档指向不存在的文件——本轮全数落位并实测）（round 57 加了崩溃注入 8 条、round 58 加了 IO 错误注入 5 条、round 59 加了长跑稳态 2 条、round 60 加了损坏与恶意输入 9 条、round 61 加了文件损坏 fuzz 19 条、收编公开仓 v1.1 线加了冻结原件与 v1.1 共 3 条；v1.1 迭代包（CHANGELOG_V1.1）把 `tests/test_ganglion_v11.py` 扩到 45 条，全量实测 **271 passed**；参数化会把一组用例展开成多条；两个数都是实测的，不是估的）。
 
 ### 真并行：6 进程 × 80 步（round 56 量，**抓到 4 处根因**）
 
