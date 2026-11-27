@@ -20,6 +20,6 @@
 
 ## 版本状态
 
-- `ganglion_v11.py` 150 行（≤150 上限钉住），纯标准库单文件。
+- `ganglion_v11.py` 148 行（≤150 上限钉住），纯标准库单文件。
 - 测试：`tests/test_ganglion_v11.py` **45 passed**；公开面全量 **271 passed**；conformance **45/45**。
 - `python demo.py` 一键复算六条对比，末行输出「全部对比项符合预期: 是」。
